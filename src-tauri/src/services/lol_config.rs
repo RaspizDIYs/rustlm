@@ -639,11 +639,7 @@ impl LolConfigService {
             ));
         }
         set_readonly_attribute(&path, readonly)?;
-        self.logger.info(&format!(
-            "lol_config: set_readonly={} on {}",
-            readonly,
-            path.display()
-        ));
+        self.logger.info(&format!("lol_config: set_readonly={readonly}"));
         Ok(())
     }
 
@@ -689,10 +685,7 @@ impl LolConfigService {
                 settings: Some(raw),
             },
         )?;
-        self.logger.info(&format!(
-            "lol_config: created preset {} ({})",
-            meta.name, id
-        ));
+        self.logger.info("lol_config: created preset");
         Ok(meta)
     }
 
@@ -717,11 +710,7 @@ impl LolConfigService {
             Ok(())
         })?;
 
-        self.logger.info(&format!(
-            "lol_config: applied preset {} → {}",
-            id,
-            dst.display()
-        ));
+        self.logger.info("lol_config: applied preset");
         Ok(())
     }
 
@@ -741,8 +730,7 @@ impl LolConfigService {
                 settings: None,
             },
         )?;
-        self.logger
-            .info(&format!("lol_config: deleted preset {}", id));
+        self.logger.info("lol_config: deleted preset");
         Ok(())
     }
 
@@ -775,10 +763,7 @@ impl LolConfigService {
         let serialized = serde_json::to_string_pretty(&payload)?;
         super::network::atomic_write(Path::new(&dst_path), serialized.as_bytes())
             .map_err(AppError::Custom)?;
-        self.logger.info(&format!(
-            "lol_config: exported preset {} → {}",
-            id, dst_path
-        ));
+        self.logger.info("lol_config: exported preset");
         Ok(())
     }
 
@@ -819,10 +804,7 @@ impl LolConfigService {
                 settings: Some(settings_raw),
             },
         )?;
-        self.logger.info(&format!(
-            "lol_config: imported preset {} ({})",
-            meta.name, id
-        ));
+        self.logger.info("lol_config: imported preset");
         Ok(meta)
     }
 }

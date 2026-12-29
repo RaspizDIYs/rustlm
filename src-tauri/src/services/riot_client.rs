@@ -1737,9 +1737,20 @@ impl RiotClientService {
 
     /// Wait for RSO authorization state to match target (polling every 300ms).
     pub async fn wait_for_rso_state(&self, authorized: bool, timeout: Duration) -> bool {
+        self.wait_for_rso_observed(authorized, timeout, |_| {}).await
+    }
+
+    pub async fn wait_for_rso_observed(
+        &self,
+        authorized: bool,
+        timeout: Duration,
+        mut observe: impl FnMut(Option<bool>),
+    ) -> bool {
         tokio::time::timeout(timeout, async {
             loop {
-                if self.rso_authorization_state().await == Some(authorized) {
+                let current = self.rso_authorization_state().await;
+                observe(current);
+                if current == Some(authorized) {
                     return true;
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;

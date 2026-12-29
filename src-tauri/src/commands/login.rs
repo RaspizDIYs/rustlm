@@ -144,37 +144,53 @@ async fn login_with_credentials_for_game(
     if std::env::var_os("RUSTLM_TEST_LCU").is_some() {
         return Err("В режиме воспроизведения вход в Riot отключён".into());
     }
-    ensure_safe_switch(state).await?;
-    if game.uses_league() {
-        // Register before prepare: an aborted prepare worker may set the flag later.
-        action.retain_config_login(state.lol_config.login_lifecycle_flag());
+    let attempt = state.logger.begin_attempt(game.name());
+    let result = async {
+        if cfg!(debug_assertions) {
+            state.logger.login_flow("SWITCH_CHECK", None);
+        }
+        ensure_safe_switch(state).await?;
+        if game.uses_league() {
+            // Register before prepare: an aborted prepare worker may set the flag later.
+            action.retain_config_login(state.lol_config.login_lifecycle_flag());
+        }
+        let result = login_with_credentials_inner(
+            username,
+            plain_password,
+            shared_account,
+            game,
+            state,
+            app,
+            action.clone(),
+        )
+        .await;
+        if !game.uses_league() {
+            return result;
+        }
+        let config = state.lol_config.clone();
+        let success = result.is_ok();
+        if cfg!(debug_assertions) {
+            state.logger.login_flow("CONFIG_FINISH", Some(if success { "after_success" } else { "after_error" }));
+        }
+        let recovery = spawn_client_blocking(action.clone(), move || config.finish_login(success))
+            .await
+            .map_err(|_| "Не завершено восстановление настроек".to_string())?
+            .map_err(|error| error.to_string());
+        match (result, recovery) {
+            (Err(login), Err(recovery)) => Err(format!(
+                "{login}. Настройки ожидают восстановления: {recovery}"
+            )),
+            (Err(login), _) => Err(login),
+            (Ok(()), recovery) => recovery,
+        }
     }
-    let result = login_with_credentials_inner(
-        username,
-        plain_password,
-        shared_account,
-        game,
-        state,
-        app,
-        action.clone(),
-    )
     .await;
-    if !game.uses_league() {
-        return result;
-    }
-    let config = state.lol_config.clone();
-    let success = result.is_ok();
-    let recovery = spawn_client_blocking(action.clone(), move || config.finish_login(success))
-        .await
-        .map_err(|_| "Не завершено восстановление настроек".to_string())?
-        .map_err(|error| error.to_string());
-    match (result, recovery) {
-        (Err(login), Err(recovery)) => Err(format!(
-            "{login}. Настройки ожидают восстановления: {recovery}"
-        )),
-        (Err(login), _) => Err(login),
-        (Ok(()), recovery) => recovery,
-    }
+    attempt.finish(match &result {
+        Ok(()) => "ok",
+        Err(_) if state.login_cancelled.load(Ordering::SeqCst) => "cancelled",
+        Err(_) => "failed",
+    });
+    result
 }
 
 async fn ensure_safe_switch(state: &AppState) -> Result<(), String> {
@@ -229,8 +245,6 @@ async fn login_with_credentials_inner(
 ) -> Result<(), String> {
     check_cancelled(state)?;
     let logger: &FileLogger = &state.logger;
-    logger.login_flow("START", None);
-    logger.login_flow("DECRYPT", Some("password available in Rust memory only"));
 
     let rc = &state.riot_client;
 
@@ -246,7 +260,7 @@ async fn login_with_credentials_inner(
             delete_rc_session_data(logger);
             emit_progress(&app, "Запуск Riot Client...");
             if let Err(e) = RiotClientService::start_riot_client() {
-                logger.login_flow("ERROR", Some(&format!("start failed: {}", e)));
+                logger.login_flow("ERROR", Some("client_start_failed"));
                 return Err(format!("Не удалось запустить Riot Client: {}", e));
             }
             45
@@ -273,8 +287,14 @@ async fn login_with_credentials_inner(
     };
     check_cancelled(&state)?;
 
+    if cfg!(debug_assertions) {
+        logger.login_flow("WAIT_CLOSED", None);
+    }
     wait_league_closed(state).await?;
     if game.uses_league() {
+        if cfg!(debug_assertions) {
+            logger.login_flow("CONFIG_PREPARE", None);
+        }
         let config = state.lol_config.clone();
         spawn_client_blocking(action.clone(), move || config.prepare_login(shared_account))
             .await
@@ -527,6 +547,7 @@ async fn finalize_login(
     cancellable_login_step(rc.verify_authorized_login(username), &state.login_cancelled).await??;
     check_cancelled(state)?;
 
+    logger.login_flow("ACCOUNT_VERIFIED", None);
     if shared_account && game.uses_league() {
         let config = state.lol_config.clone();
         let username = username.to_owned();
@@ -562,12 +583,21 @@ async fn finalize_login(
             if league_started() {
                 break;
             }
+            if retried {
+                logger.login_flow("LAUNCH_RETRY", Some("after_464"));
+            }
             let Err(error) = rc.launch_league_via_rc().await else {
+                logger.login_flow("LAUNCH_ACCEPTED", None);
                 break;
             };
             match launch_failure(&error.to_string(), retried) {
                 LaunchFailure::Other => {
-                    logger.login_flow("LAUNCH", Some(&format!("launch failed: {}", error)));
+                    let message = error.to_string();
+                    let status = message.rsplit_once(": HTTP ")
+                        .and_then(|(_, tail)| tail.split_whitespace().next())
+                        .and_then(|code| code.parse::<u16>().ok())
+                        .filter(|code| (100..600).contains(code));
+                    logger.login_flow("LAUNCH_FAILED", Some(&format!("status={status:?}")));
                     return Err(format!("Не удалось запустить League of Legends: {}", error));
                 }
                 LaunchFailure::NeedsUser => {
@@ -598,6 +628,7 @@ async fn finalize_login(
     }
 
     if game.uses_league() {
+        logger.login_flow("LEAGUE_WAIT", None);
         emit_progress(app, "Ожидание League Client...");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         loop {
@@ -610,12 +641,14 @@ async fn finalize_login(
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
+                logger.login_flow("LEAGUE_TIMEOUT", None);
                 return Err(
                     "Клиент ещё не готов. Проверьте обновление League в Riot Client".into(),
                 );
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+        logger.login_flow("LEAGUE_READY", None);
         if game == RiotGame::Tft {
             cancellable_login_step(rc.verify_authorized_login(username), &state.login_cancelled)
                 .await??;
@@ -624,9 +657,11 @@ async fn finalize_login(
             rc.open_tft_lobby().await?;
         }
     }
+    if cfg!(debug_assertions) {
+        logger.login_flow("FINAL_VERIFY", None);
+    }
     cancellable_login_step(rc.verify_authorized_login(username), &state.login_cancelled).await??;
     check_cancelled(state)?;
-    logger.login_flow("DONE", Some(game.name()));
     rc.invalidate_cache();
     if !shared_account && game.uses_league() {
         trigger_cloud_sync(state);
@@ -704,6 +739,29 @@ async fn run_uia_login(
             )
         })
         .await;
+        if cfg!(debug_assertions) {
+            let category = match &result {
+                Ok(Ok(())) => None,
+                Err(_) => Some("worker"),
+                Ok(Err(e)) => {
+                    let message = e.to_string();
+                    Some(if message.contains("window not found") {
+                        "window_missing"
+                    } else if message.contains("fields not found") {
+                        "fields_missing"
+                    } else if message.contains("username was not verified") {
+                        "field_verification"
+                    } else if message.contains("Login cancelled") {
+                        "cancelled"
+                    } else {
+                        "automation"
+                    })
+                }
+            };
+            if let Some(reason) = category {
+                state.logger.login_flow("UIA_FAILURE", Some(reason));
+            }
+        }
         matches!(result, Ok(Ok(())))
     }
 }
@@ -731,11 +789,24 @@ async fn wait_rso_with_cancel(
     timeout_secs: u64,
     state: &AppState,
 ) -> Result<bool, String> {
+    let (mut unknown, mut opposite, mut matched) = (0, 0, 0);
     let result = cancellable_login_step(
-        rc.wait_for_rso_state(authorized, Duration::from_secs(timeout_secs)),
+        rc.wait_for_rso_observed(authorized, Duration::from_secs(timeout_secs), |sample| {
+            match sample {
+                None => unknown += 1,
+                Some(value) if value == authorized => matched += 1,
+                Some(_) => opposite += 1,
+            }
+        }),
         &state.login_cancelled,
     )
     .await;
+    if cfg!(debug_assertions) {
+        state.logger.login_flow(
+            "RSO_SAMPLE",
+            Some(&format!("unknown={unknown} opposite={opposite} matched={matched}")),
+        );
+    }
     if result.is_err() {
         state.logger.login_flow("CANCELLED", None);
     }
@@ -827,10 +898,10 @@ fn delete_rc_session_data(logger: &FileLogger) {
     for path in &paths_to_delete {
         if path.exists() {
             match std::fs::remove_file(path) {
-                Ok(_) => logger.login_flow("CLEANUP", Some(&format!("deleted {}", path.display()))),
+                Ok(_) => logger.login_flow("CLEANUP", Some("old session file removed")),
                 Err(e) => logger.login_flow(
                     "CLEANUP",
-                    Some(&format!("failed to delete {}: {}", path.display(), e)),
+                    Some(&format!("session cleanup failed: {:?}", e.kind())),
                 ),
             }
         }
