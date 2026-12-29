@@ -25,6 +25,7 @@ import { WithTooltip } from "@/components/ui/with-tooltip";
 
 import type { GoodLuckUser, SyncAccountData, SyncStatus } from "@/lib/tauri";
 import { goodluckAvatarSrc } from "@/lib/goodluck-display";
+import { RiotCacheCard } from "@/components/riot-cache-card";
 import { TotpSetupDialog } from "@/components/totp-setup-dialog";
 import { TotpVerifyDialog } from "@/components/totp-verify-dialog";
 import { needsCloudTotpVerification } from "@/lib/cloud-totp";
@@ -405,6 +406,8 @@ export default function SettingsPage() {
             )}
           </CardContent>
         </Card>
+
+        <RiotCacheCard />
 
         <Card>
           <CardHeader>

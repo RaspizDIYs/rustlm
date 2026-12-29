@@ -319,7 +319,7 @@ impl RiotClientService {
 
     /// Check if a process is running by name using Windows ToolHelp API.
     /// Handles names with spaces (e.g. "Riot Client.exe") without shell quoting issues.
-    fn is_process_running(name: &str) -> bool {
+    pub(crate) fn is_process_running(name: &str) -> bool {
         #[cfg(windows)]
         {
             Self::find_process_pids(name).len() > 0

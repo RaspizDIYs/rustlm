@@ -148,6 +148,7 @@ pub fn run() {
             commands::unglitch::unglitch_export_diagnostics,
             commands::unglitch::unglitch_watch_enabled,
             commands::riot_client::kill_league,
+            commands::riot_cache::change_riot_cache,
             commands::riot_client::start_riot_client,
             commands::riot_client::restart_league,
             commands::riot_client::probe_connectivity,

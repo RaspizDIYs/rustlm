@@ -9,6 +9,7 @@ pub mod logs;
 pub mod lol_config;
 pub mod migration;
 pub mod reveal;
+pub mod riot_cache;
 pub mod riot_client;
 pub mod rune_pages;
 pub mod settings;

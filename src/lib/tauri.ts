@@ -142,6 +142,10 @@ export async function restartLeague(): Promise<void> {
   return invoke("restart_league");
 }
 
+export async function changeRiotCache(restore: boolean): Promise<void> {
+  return invoke("change_riot_cache", { restore });
+}
+
 export async function startRiotClient(): Promise<void> {
   return invoke("start_riot_client");
 }
