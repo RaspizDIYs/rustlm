@@ -101,11 +101,10 @@ fn apply(moves: &[Move]) -> Result<(), String> {
 #[tauri::command]
 pub fn change_riot_cache(restore: bool) -> Result<(), String> {
     use crate::services::riot_client::RiotClientService;
-    use std::{sync::Mutex, time::SystemTime};
-    static LOCK: Mutex<()> = Mutex::new(());
-    let _guard = LOCK
+    use std::time::SystemTime;
+    let _guard = crate::services::client_action()
         .try_lock()
-        .map_err(|_| "Операция с кэшем уже выполняется.")?;
+        .map_err(|_| "Дождитесь завершения входа или восстановления Riot Client.")?;
     if !cfg!(windows) {
         return Err("Доступно только в Windows.".into());
     }

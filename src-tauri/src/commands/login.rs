@@ -229,7 +229,7 @@ async fn login_with_credentials_inner(
 ) -> Result<(), String> {
     check_cancelled(state)?;
     let logger: &FileLogger = &state.logger;
-    logger.login_flow("START", Some(&format!("user={}", username)));
+    logger.login_flow("START", None);
     logger.login_flow("DECRYPT", Some("password available in Rust memory only"));
 
     let rc = &state.riot_client;
@@ -297,7 +297,7 @@ async fn login_with_credentials_inner(
     check_cancelled(&state)?;
 
     if uia_ok {
-        logger.login_flow("UIA", Some("success"));
+        logger.login_flow("UIA", Some("submitted, awaiting Riot confirmation"));
         return finalize_login(
             rc,
             logger,
@@ -474,6 +474,31 @@ async fn prepare_logout(
     Ok(10)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchFailure {
+    WaitOnce,
+    NeedsUser,
+    Other,
+}
+
+fn launch_failure(error: &str, retried: bool) -> LaunchFailure {
+    // A timeout or dropped response is ambiguous. Never replay those requests.
+    if !error.ends_with(": HTTP 464 eula_not_accepted") {
+        return LaunchFailure::Other;
+    }
+    if retried {
+        LaunchFailure::NeedsUser
+    } else {
+        LaunchFailure::WaitOnce
+    }
+}
+
+fn league_started() -> bool {
+    RiotClientService::is_league_running()
+        || RiotClientService::is_process_running("LeagueClient.exe")
+        || RiotClientService::is_process_running("League of Legends.exe")
+}
+
 /// Wait for authorization and launch League.
 async fn finalize_login(
     rc: &RiotClientService,
@@ -488,8 +513,14 @@ async fn finalize_login(
     emit_progress(app, "Ожидание авторизации...");
     logger.login_flow("AUTH", Some("waiting for RSO authorization..."));
     if !wait_rso_with_cancel(rc, true, 20, state).await? {
-        return Err("Авторизация не подтверждена в течение 20 секунд".to_string());
+        logger.login_flow("AUTH_PENDING", Some("no confirmation after 20s"));
+        emit_progress(app, "Riot ещё не подтвердил вход. Проверьте окно клиента и запросы подтверждения. Можно отменить ожидание.");
+        if !wait_rso_with_cancel(rc, true, 100, state).await? {
+            logger.login_flow("AUTH_TIMEOUT", Some("no confirmation after 120s"));
+            return Err("Riot не подтвердил вход за 2 минуты. Проверьте окно Riot Client и подключение к сети.".into());
+        }
     }
+    logger.login_flow("AUTH_CONFIRMED", None);
 
     check_cancelled(state)?;
 
@@ -525,11 +556,43 @@ async fn finalize_login(
     } else if !RiotClientService::is_league_running() {
         emit_progress(app, "Запуск League of Legends...");
         logger.login_flow("LAUNCH", Some("launching League of Legends..."));
-        match rc.launch_league_via_rc().await {
-            Ok(_) => {}
-            Err(e) => {
-                logger.login_flow("LAUNCH", Some(&format!("launch failed: {}", e)));
-                return Err(format!("Не удалось запустить League of Legends: {}", e));
+        let mut retried = false;
+        loop {
+            check_cancelled(state)?;
+            if league_started() {
+                break;
+            }
+            let Err(error) = rc.launch_league_via_rc().await else {
+                break;
+            };
+            match launch_failure(&error.to_string(), retried) {
+                LaunchFailure::Other => {
+                    logger.login_flow("LAUNCH", Some(&format!("launch failed: {}", error)));
+                    return Err(format!("Не удалось запустить League of Legends: {}", error));
+                }
+                LaunchFailure::NeedsUser => {
+                    logger.login_flow("LAUNCH_EULA", Some("confirmation still pending"));
+                    return Err("Вход выполнен. Откройте Riot Client, проверьте условия использования и запустите Лигу там.".into());
+                }
+                LaunchFailure::WaitOnce => {
+                    // RSO can succeed before Riot has loaded previously accepted terms.
+                    retried = true;
+                    logger.login_flow("LAUNCH_EULA", Some("464, waiting for Riot"));
+                    emit_progress(app, "Вход выполнен. Riot проверяет условия использования…");
+                    cancellable_login_step(
+                        tokio::time::sleep(Duration::from_secs(2)),
+                        &state.login_cancelled,
+                    )
+                    .await?;
+                    if league_started() {
+                        break;
+                    }
+                    cancellable_login_step(
+                        rc.verify_authorized_login(username),
+                        &state.login_cancelled,
+                    )
+                    .await??;
+                }
             }
         }
     }
@@ -777,6 +840,22 @@ fn delete_rc_session_data(logger: &FileLogger) {
 #[cfg(test)]
 mod login_guard_tests {
     use super::*;
+
+    #[test]
+    fn only_a_confirmed_eula_rejection_allows_a_single_launch_retry() {
+        let eula = "RC /product-launcher: HTTP 464 eula_not_accepted";
+        assert_eq!(launch_failure(eula, false), LaunchFailure::WaitOnce);
+        assert_eq!(launch_failure(eula, true), LaunchFailure::NeedsUser);
+        for error in [
+            "RC request failed: timeout", "RC /launch: HTTP 464",
+            "RC /launch: HTTP 401", "RC /launch: HTTP 403 eula_not_accepted",
+            "RC /launch: HTTP 429", "RC /launch: HTTP 503",
+        ] {
+            assert_eq!(launch_failure(error, false), LaunchFailure::Other);
+            assert_eq!(launch_failure(error, true), LaunchFailure::Other);
+        }
+    }
+
     #[tokio::test]
     async fn unconfirmed_process_exit_never_allows_session_cleanup_to_continue() {
         let cancelled = AtomicBool::new(false);
