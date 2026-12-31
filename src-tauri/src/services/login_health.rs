@@ -57,7 +57,9 @@ fn logs(dir: &Path) -> Vec<(PathBuf, u64)> {
             {
                 return None;
             }
-            let meta = entry.metadata().ok()?;
+            // Windows directory entries can retain the pre-append size until Riot
+            // closes its writer. Query the open file for the live EOF instead.
+            let meta = fs::File::open(entry.path()).ok()?.metadata().ok()?;
             Some((meta.modified().ok()?, entry.path(), meta.len()))
         })
         .collect();
@@ -91,23 +93,20 @@ impl RiotLog {
     }
 
     pub fn captcha_error(&self) -> Option<&'static str> {
-        for (path, size) in logs(&self.directory) {
+        for (path, _) in logs(&self.directory) {
+            let Ok(mut file) = fs::File::open(&path) else {
+                continue;
+            };
+            let Ok(meta) = file.metadata() else { continue };
+            let size = meta.len();
             let start = match self.offsets.get(&path) {
                 Some(offset) if *offset <= size => *offset,
-                _ if fs::metadata(&path)
-                    .and_then(|m| m.created())
-                    .is_ok_and(|t| t >= self.started) =>
-                {
-                    0
-                }
+                _ if meta.created().is_ok_and(|t| t >= self.started) => 0,
                 _ => continue,
             };
             if size == start {
                 continue;
             }
-            let Ok(mut file) = fs::File::open(path) else {
-                continue;
-            };
             let pos = start.max(size.saturating_sub(TAIL));
             let mut buf = Vec::new();
             if file.seek(SeekFrom::Start(pos)).is_err()
