@@ -278,7 +278,7 @@ impl AutoAcceptService {
                     self.force_polling.store(false, Ordering::SeqCst);
                     loop {
                         if let Some(auth) = self.riot_client.get_lcu_auth() {
-                            log::info!("[WS] LCU credentials found (port={})", auth.0);
+                            log::info!("[WS] LCU available");
                             break auth;
                         }
                         tokio::select! {
@@ -323,18 +323,23 @@ impl AutoAcceptService {
                     self.force_polling.store(true, Ordering::SeqCst);
                 }
                 Err(e) => {
-                    log::error!("[WS] WebSocket error: {}", e);
                     if !self.riot_client.invalidate_if_generation(generation) {
                         continue;
                     }
                     self.force_polling.store(true, Ordering::SeqCst);
                     let failures = self.ws_failures.fetch_add(1, Ordering::SeqCst) + 1;
-                    if failures >= 3 {
-                        self.force_polling.store(true, Ordering::SeqCst);
-                        log::warn!(
-                            "[WS] WebSocket failed {}x, enabling polling fallback",
-                            failures
-                        );
+                    if failures.is_power_of_two() || failures == 3 {
+                        let error = e.to_string();
+                        let reason = if error.contains("timed out") {
+                            "timeout"
+                        } else if error.contains("WS read error") {
+                            "read"
+                        } else if error.contains("heartbeat") {
+                            "heartbeat"
+                        } else {
+                            "connection"
+                        };
+                        log::warn!("[WS] polling fallback: failures={failures} reason={reason}");
                     }
                 }
             }
@@ -1824,7 +1829,7 @@ impl AutoAcceptService {
             .lcu_patch_if(&endpoint, &hover_body, is_current)
             .await
         {
-            Ok(resp) => log::info!("[ChampSelect] {} hover ok: '{}'", action_str, resp),
+            Ok(_) => log::info!("[ChampSelect] {} hover ok", action_str),
             Err(e) => {
                 log::warn!(
                     "[ChampSelect] {} hover response unavailable, verifying: {}",
@@ -1897,7 +1902,7 @@ impl AutoAcceptService {
             .lcu_patch_if(&endpoint, &complete_body, is_current)
             .await
         {
-            Ok(resp) => log::info!("[ChampSelect] {} lock-in ok: '{}'", action_str, resp),
+            Ok(_) => log::info!("[ChampSelect] {} lock-in ok", action_str),
             Err(e) => {
                 log::warn!(
                     "[ChampSelect] {} lock-in response unavailable, verifying: {}",

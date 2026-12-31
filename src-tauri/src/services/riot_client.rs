@@ -319,7 +319,7 @@ impl RiotClientService {
 
     /// Check if a process is running by name using Windows ToolHelp API.
     /// Handles names with spaces (e.g. "Riot Client.exe") without shell quoting issues.
-    fn is_process_running(name: &str) -> bool {
+    pub(crate) fn is_process_running(name: &str) -> bool {
         #[cfg(windows)]
         {
             Self::find_process_pids(name).len() > 0
@@ -334,39 +334,39 @@ impl RiotClientService {
     /// Find all PIDs of a process by name using CreateToolhelp32Snapshot.
     #[cfg(windows)]
     fn find_process_pids(name: &str) -> Vec<u32> {
-        use windows::Win32::Foundation::CloseHandle;
+        Self::checked_process_pids(&[name]).unwrap_or_default()
+    }
+
+    /// Cache operations must distinguish a failed snapshot from an idle client.
+    #[cfg(windows)]
+    pub(crate) fn checked_process_pids(names: &[&str]) -> windows::core::Result<Vec<u32>> {
+        use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES};
         use windows::Win32::System::Diagnostics::ToolHelp::*;
 
         let mut pids = Vec::new();
         unsafe {
-            let snapshot = match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-                Ok(h) => h,
-                Err(_) => return pids,
-            };
-
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
             let mut entry = PROCESSENTRY32W::default();
             entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-
-            if Process32FirstW(snapshot, &mut entry).is_ok() {
-                loop {
-                    let exe_name = String::from_utf16_lossy(
-                        &entry.szExeFile[..entry
-                            .szExeFile
-                            .iter()
-                            .position(|&c| c == 0)
-                            .unwrap_or(entry.szExeFile.len())],
-                    );
-                    if exe_name.eq_ignore_ascii_case(name) {
-                        pids.push(entry.th32ProcessID);
-                    }
-                    if Process32NextW(snapshot, &mut entry).is_err() {
-                        break;
-                    }
+            let mut next = Process32FirstW(snapshot, &mut entry);
+            let mut seen = false;
+            while next.is_ok() {
+                seen = true;
+                let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                if names.iter().any(|name| exe.eq_ignore_ascii_case(name)) {
+                    pids.push(entry.th32ProcessID);
                 }
+                next = Process32NextW(snapshot, &mut entry);
             }
             let _ = CloseHandle(snapshot);
+            if let Err(e) = next {
+                if !seen || e.code() != windows::core::HRESULT::from_win32(ERROR_NO_MORE_FILES.0) {
+                    return Err(e);
+                }
+            }
         }
-        pids
+        Ok(pids)
     }
 
     /// Check if any Riot Client process is running.
@@ -1737,9 +1737,20 @@ impl RiotClientService {
 
     /// Wait for RSO authorization state to match target (polling every 300ms).
     pub async fn wait_for_rso_state(&self, authorized: bool, timeout: Duration) -> bool {
+        self.wait_for_rso_observed(authorized, timeout, |_| {}).await
+    }
+
+    pub async fn wait_for_rso_observed(
+        &self,
+        authorized: bool,
+        timeout: Duration,
+        mut observe: impl FnMut(Option<bool>),
+    ) -> bool {
         tokio::time::timeout(timeout, async {
             loop {
-                if self.rso_authorization_state().await == Some(authorized) {
+                let current = self.rso_authorization_state().await;
+                observe(current);
+                if current == Some(authorized) {
                     return true;
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;

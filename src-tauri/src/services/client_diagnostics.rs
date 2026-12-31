@@ -92,6 +92,33 @@ pub struct DiagnosticEvent {
     pub outcome: &'static str,
     pub duration_ms: u64,
     pub status: Option<u16>,
+    #[serde(skip)]
+    poll: bool,
+}
+
+#[derive(Default)]
+struct PollLog(BTreeMap<Area, (u64, u64)>);
+
+impl PollLog {
+    fn should_log(&mut self, event: &DiagnosticEvent) -> bool {
+        if !event.poll || event.status.is_some() || event.outcome != "failed" {
+            return true;
+        }
+        let entry = self.0.entry(event.area).or_default();
+        entry.0 += 1;
+        entry.1 = entry.1.max(event.duration_ms);
+        entry.0 == 1
+    }
+
+    fn flush(&mut self, logger: &super::file_logger::FileLogger) {
+        for (area, (count, max_ms)) in std::mem::take(&mut self.0) {
+            if count > 1 {
+                logger.info(&format!(
+                    "[ClientDiagnostics] {area:?}: GET no HTTP response, observed={count} max_ms={max_ms}"
+                ));
+            }
+        }
+    }
 }
 #[derive(Clone, Serialize)]
 pub struct Report {
@@ -141,6 +168,7 @@ impl ClientDiagnostics {
         outcome: &'static str,
         duration_ms: u64,
         status: Option<u16>,
+        poll: bool,
     ) {
         data.next_id += 1;
         let id = data.next_id;
@@ -150,6 +178,7 @@ impl ClientDiagnostics {
             outcome,
             duration_ms,
             status,
+            poll,
         });
         if data.events.len() > 24 {
             data.events.pop_front();
@@ -191,6 +220,7 @@ impl ClientDiagnostics {
                 },
                 ms,
                 status,
+                method == "GET",
             );
         }
     }
@@ -206,6 +236,7 @@ impl ClientDiagnostics {
             },
             elapsed.as_millis() as u64,
             None,
+            false,
         );
     }
 
@@ -290,15 +321,27 @@ impl ClientDiagnostics {
     }
 
     pub async fn run(self: Arc<Self>, logger: Arc<super::file_logger::FileLogger>) {
+        let mut polls = PollLog::default();
+        let mut window = Instant::now();
         let mut last_id = 0;
         let mut last_state = String::new();
         loop {
             self.probe().await;
             let report = self.snapshot();
             let state = format!("{}:{}", report.ui.state, report.ui.waiting_ms >= 30000);
+            if state != last_state || window.elapsed() >= Duration::from_secs(300) {
+                polls.flush(&logger);
+                window = Instant::now();
+            }
             if state != last_state {
                 logger.info(&format!("[ClientDiagnostics] UIA: {state}"));
                 last_state = state;
+            }
+            if let Some(oldest) = report.events.last() {
+                let missed = oldest.id.saturating_sub(last_id + 1);
+                if missed > 0 {
+                    logger.info(&format!("[ClientDiagnostics] history gap: {missed} events"));
+                }
             }
             for event in report
                 .events
@@ -306,6 +349,9 @@ impl ClientDiagnostics {
                 .rev()
                 .filter(|event| event.id > last_id)
             {
+                if !polls.should_log(event) {
+                    continue;
+                }
                 logger.info(&format!(
                     "[ClientDiagnostics] {:?}: {}; {} ms; HTTP {:?}",
                     event.area, event.outcome, event.duration_ms, event.status
@@ -322,6 +368,25 @@ impl ClientDiagnostics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_repeated_get_failures_without_http_response_are_grouped() {
+        let diag = ClientDiagnostics::default();
+        let mut polls = PollLog::default();
+        for (method, status, expected) in [
+            ("GET", None, true), ("GET", None, false),
+            ("POST", None, true), ("GET", Some(500), true),
+        ] {
+            diag.request(method, "/lol-champ-select/v1/session", status, Duration::ZERO);
+            assert_eq!(polls.should_log(&diag.snapshot().events[0]), expected);
+        }
+        assert_eq!(diag.snapshot().requests[0].errors, 4);
+        let path = std::env::temp_dir().join(format!("rustlm-poll-{}.log", rand::random::<u64>()));
+        let log = super::super::file_logger::FileLogger::for_test(path.clone());
+        polls.flush(&log);
+        assert!(log.get_log_lines()[0].contains("observed=2"));
+        assert!(polls.0.is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn export_is_versioned_unique_and_does_not_destroy_reports_when_folder_is_unavailable() {
         let folder = std::env::temp_dir().join(format!("rustlm-diag-{}", rand::random::<u128>()));

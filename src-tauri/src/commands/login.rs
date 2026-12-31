@@ -8,6 +8,7 @@ use tauri::{Emitter, State};
 
 use crate::commands::accounts::{spawn_post_login_lcu_refresh, trigger_cloud_sync};
 use crate::services::file_logger::FileLogger;
+use crate::services::login_health::{self, RiotLog};
 use crate::services::riot_client::{LoginPhase, RiotClientService};
 use crate::services::riot_game::RiotGame;
 use crate::state::AppState;
@@ -144,37 +145,54 @@ async fn login_with_credentials_for_game(
     if std::env::var_os("RUSTLM_TEST_LCU").is_some() {
         return Err("В режиме воспроизведения вход в Riot отключён".into());
     }
-    ensure_safe_switch(state).await?;
-    if game.uses_league() {
-        // Register before prepare: an aborted prepare worker may set the flag later.
-        action.retain_config_login(state.lol_config.login_lifecycle_flag());
+    let _ = app.emit("login-help", "clear");
+    let attempt = state.logger.begin_attempt(game.name());
+    let result = async {
+        if cfg!(debug_assertions) {
+            state.logger.login_flow("SWITCH_CHECK", None);
+        }
+        ensure_safe_switch(state).await?;
+        if game.uses_league() {
+            // Register before prepare: an aborted prepare worker may set the flag later.
+            action.retain_config_login(state.lol_config.login_lifecycle_flag());
+        }
+        let result = login_with_credentials_inner(
+            username,
+            plain_password,
+            shared_account,
+            game,
+            state,
+            app,
+            action.clone(),
+        )
+        .await;
+        if !game.uses_league() {
+            return result;
+        }
+        let config = state.lol_config.clone();
+        let success = result.is_ok();
+        if cfg!(debug_assertions) {
+            state.logger.login_flow("CONFIG_FINISH", Some(if success { "after_success" } else { "after_error" }));
+        }
+        let recovery = spawn_client_blocking(action.clone(), move || config.finish_login(success))
+            .await
+            .map_err(|_| "Не завершено восстановление настроек".to_string())?
+            .map_err(|error| error.to_string());
+        match (result, recovery) {
+            (Err(login), Err(recovery)) => Err(format!(
+                "{login}. Настройки ожидают восстановления: {recovery}"
+            )),
+            (Err(login), _) => Err(login),
+            (Ok(()), recovery) => recovery,
+        }
     }
-    let result = login_with_credentials_inner(
-        username,
-        plain_password,
-        shared_account,
-        game,
-        state,
-        app,
-        action.clone(),
-    )
     .await;
-    if !game.uses_league() {
-        return result;
-    }
-    let config = state.lol_config.clone();
-    let success = result.is_ok();
-    let recovery = spawn_client_blocking(action.clone(), move || config.finish_login(success))
-        .await
-        .map_err(|_| "Не завершено восстановление настроек".to_string())?
-        .map_err(|error| error.to_string());
-    match (result, recovery) {
-        (Err(login), Err(recovery)) => Err(format!(
-            "{login}. Настройки ожидают восстановления: {recovery}"
-        )),
-        (Err(login), _) => Err(login),
-        (Ok(()), recovery) => recovery,
-    }
+    attempt.finish(match &result {
+        Ok(()) => "ok",
+        Err(_) if state.login_cancelled.load(Ordering::SeqCst) => "cancelled",
+        Err(_) => "failed",
+    });
+    result
 }
 
 async fn ensure_safe_switch(state: &AppState) -> Result<(), String> {
@@ -229,14 +247,23 @@ async fn login_with_credentials_inner(
 ) -> Result<(), String> {
     check_cancelled(state)?;
     let logger: &FileLogger = &state.logger;
-    logger.login_flow("START", Some(&format!("user={}", username)));
-    logger.login_flow("DECRYPT", Some("password available in Rust memory only"));
 
     let rc = &state.riot_client;
 
     // 2. Detect current phase
     emit_progress(&app, "Определение состояния...");
-    let phase = rc.detect_login_phase().await;
+    let baseline = RiotLog::begin();
+    emit_progress(&app, "Проверка доступности hCaptcha…");
+    let (phase, probe) = cancellable_login_step(
+        async { tokio::join!(rc.detect_login_phase(), login_health::probe()) },
+        &state.login_cancelled,
+    ).await?;
+    check_cancelled(state)?;
+    logger.login_flow("HCAPTCHA_PROBE", Some(probe));
+    let health = LoginHealth { baseline, network_warning: probe != "complete" };
+    if health.network_warning {
+        let _ = app.emit("login-help", "network");
+    }
     logger.login_flow("PHASE", Some(&format!("{:?}", phase)));
 
     // 3. React to phase — shortest path to login page
@@ -246,7 +273,7 @@ async fn login_with_credentials_inner(
             delete_rc_session_data(logger);
             emit_progress(&app, "Запуск Riot Client...");
             if let Err(e) = RiotClientService::start_riot_client() {
-                logger.login_flow("ERROR", Some(&format!("start failed: {}", e)));
+                logger.login_flow("ERROR", Some("client_start_failed"));
                 return Err(format!("Не удалось запустить Riot Client: {}", e));
             }
             45
@@ -273,8 +300,14 @@ async fn login_with_credentials_inner(
     };
     check_cancelled(&state)?;
 
+    if cfg!(debug_assertions) {
+        logger.login_flow("WAIT_CLOSED", None);
+    }
     wait_league_closed(state).await?;
     if game.uses_league() {
+        if cfg!(debug_assertions) {
+            logger.login_flow("CONFIG_PREPARE", None);
+        }
         let config = state.lol_config.clone();
         spawn_client_blocking(action.clone(), move || config.prepare_login(shared_account))
             .await
@@ -297,8 +330,9 @@ async fn login_with_credentials_inner(
     check_cancelled(&state)?;
 
     if uia_ok {
-        logger.login_flow("UIA", Some("success"));
+        logger.login_flow("UIA", Some("submitted, awaiting Riot confirmation"));
         return finalize_login(
+            &health,
             rc,
             logger,
             &app,
@@ -340,6 +374,7 @@ async fn login_with_credentials_inner(
         if uia_ok {
             logger.login_flow("FALLBACK_SOFT", Some("succeeded"));
             return finalize_login(
+                &health,
                 rc,
                 logger,
                 &app,
@@ -376,6 +411,7 @@ async fn login_with_credentials_inner(
     if uia_ok {
         logger.login_flow("FALLBACK_HARD", Some("succeeded"));
         return finalize_login(
+            &health,
             rc,
             logger,
             &app,
@@ -474,8 +510,69 @@ async fn prepare_logout(
     Ok(10)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchFailure {
+    CheckRunning,
+    WaitOnce,
+    NeedsUser,
+    Other,
+}
+
+fn launch_failure(error: &str, retried: bool) -> LaunchFailure {
+    if error.ends_with(": HTTP 423") {
+        return LaunchFailure::CheckRunning;
+    }
+    // A timeout or dropped response is ambiguous. Never replay those requests.
+    if !error.ends_with(": HTTP 464 eula_not_accepted") {
+        return LaunchFailure::Other;
+    }
+    if retried {
+        LaunchFailure::NeedsUser
+    } else {
+        LaunchFailure::WaitOnce
+    }
+}
+
+fn league_started() -> bool {
+    RiotClientService::is_league_running()
+        || RiotClientService::is_process_running("LeagueClient.exe")
+        || RiotClientService::is_process_running("League of Legends.exe")
+}
+
+struct LoginHealth {
+    baseline: Option<RiotLog>,
+    network_warning: bool,
+}
+
+impl LoginHealth {
+    fn hint(&self, logger: &FileLogger) -> &'static str {
+        if let Some(reason) = self.baseline.as_ref().and_then(RiotLog::captcha_error) {
+            logger.login_flow("RIOT_HCAPTCHA", Some(reason));
+            "captcha"
+        } else if self.network_warning {
+            "pending-network"
+        } else {
+            "pending"
+        }
+    }
+}
+
+async fn confirm_running(is_running: impl Fn() -> bool, grace: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + grace;
+    loop {
+        if is_running() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// Wait for authorization and launch League.
 async fn finalize_login(
+    health: &LoginHealth,
     rc: &RiotClientService,
     logger: &FileLogger,
     app: &tauri::AppHandle,
@@ -488,14 +585,37 @@ async fn finalize_login(
     emit_progress(app, "Ожидание авторизации...");
     logger.login_flow("AUTH", Some("waiting for RSO authorization..."));
     if !wait_rso_with_cancel(rc, true, 20, state).await? {
-        return Err("Авторизация не подтверждена в течение 20 секунд".to_string());
+        logger.login_flow("AUTH_PENDING", Some("no confirmation after 20s"));
+        let mut hint = health.hint(logger);
+        let _ = app.emit("login-help", hint);
+        emit_progress(app, "Проверьте окно Riot Client. Если оно зависло, отмените ожидание и обновите кэш.");
+        // A CAPTCHA error can arrive after the initial 20-second notice.
+        for remaining in (0..5).rev() {
+            if wait_rso_with_cancel(rc, true, 20, state).await? {
+                break;
+            }
+            if hint != "captcha" {
+                let latest = health.hint(logger);
+                if latest != hint {
+                    hint = latest;
+                    let _ = app.emit("login-help", hint);
+                }
+            }
+            if remaining == 0 {
+                logger.login_flow("AUTH_TIMEOUT", Some("no confirmation after 120s"));
+                return Err("Riot не подтвердил вход за 2 минуты. Проверьте окно клиента. Если оно зависло, можно обновить кэш в настройках RustLM.".into());
+            }
+        }
     }
+    let _ = app.emit("login-help", "clear");
+    logger.login_flow("AUTH_CONFIRMED", None);
 
     check_cancelled(state)?;
 
     cancellable_login_step(rc.verify_authorized_login(username), &state.login_cancelled).await??;
     check_cancelled(state)?;
 
+    logger.login_flow("ACCOUNT_VERIFIED", None);
     if shared_account && game.uses_league() {
         let config = state.lol_config.clone();
         let username = username.to_owned();
@@ -525,16 +645,73 @@ async fn finalize_login(
     } else if !RiotClientService::is_league_running() {
         emit_progress(app, "Запуск League of Legends...");
         logger.login_flow("LAUNCH", Some("launching League of Legends..."));
-        match rc.launch_league_via_rc().await {
-            Ok(_) => {}
-            Err(e) => {
-                logger.login_flow("LAUNCH", Some(&format!("launch failed: {}", e)));
-                return Err(format!("Не удалось запустить League of Legends: {}", e));
+        let mut retried = false;
+        loop {
+            check_cancelled(state)?;
+            if league_started() {
+                break;
+            }
+            if retried {
+                logger.login_flow("LAUNCH_RETRY", Some("after_464"));
+            }
+            let Err(error) = rc.launch_league_via_rc().await else {
+                logger.login_flow("LAUNCH_ACCEPTED", None);
+                break;
+            };
+            match launch_failure(&error.to_string(), retried) {
+                LaunchFailure::CheckRunning => {
+                    logger.login_flow("LAUNCH_423", None);
+                    let running = cancellable_login_step(
+                        confirm_running(league_started, Duration::from_secs(5)),
+                        &state.login_cancelled,
+                    ).await?;
+                    check_cancelled(state)?;
+                    if !running {
+                        logger.login_flow("LAUNCH_FAILED", Some("423_without_process"));
+                        return Err("Riot вернул HTTP 423, но процесс League не найден. Проверьте окно Riot Client.".into());
+                    }
+                    // Still require LCU readiness and final account verification below.
+                    logger.login_flow("LEAGUE_ALREADY_RUNNING", Some("after_423"));
+                    break;
+                }
+                LaunchFailure::Other => {
+                    let message = error.to_string();
+                    let status = message.rsplit_once(": HTTP ")
+                        .and_then(|(_, tail)| tail.split_whitespace().next())
+                        .and_then(|code| code.parse::<u16>().ok())
+                        .filter(|code| (100..600).contains(code));
+                    logger.login_flow("LAUNCH_FAILED", Some(&format!("status={status:?}")));
+                    return Err(format!("Не удалось запустить League of Legends: {}", error));
+                }
+                LaunchFailure::NeedsUser => {
+                    logger.login_flow("LAUNCH_EULA", Some("confirmation still pending"));
+                    return Err("Вход выполнен. Откройте Riot Client, проверьте условия использования и запустите Лигу там.".into());
+                }
+                LaunchFailure::WaitOnce => {
+                    // RSO can succeed before Riot has loaded previously accepted terms.
+                    retried = true;
+                    logger.login_flow("LAUNCH_EULA", Some("464, waiting for Riot"));
+                    emit_progress(app, "Вход выполнен. Riot проверяет условия использования…");
+                    cancellable_login_step(
+                        tokio::time::sleep(Duration::from_secs(2)),
+                        &state.login_cancelled,
+                    )
+                    .await?;
+                    if league_started() {
+                        break;
+                    }
+                    cancellable_login_step(
+                        rc.verify_authorized_login(username),
+                        &state.login_cancelled,
+                    )
+                    .await??;
+                }
             }
         }
     }
 
     if game.uses_league() {
+        logger.login_flow("LEAGUE_WAIT", None);
         emit_progress(app, "Ожидание League Client...");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         loop {
@@ -547,12 +724,14 @@ async fn finalize_login(
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
+                logger.login_flow("LEAGUE_TIMEOUT", None);
                 return Err(
                     "Клиент ещё не готов. Проверьте обновление League в Riot Client".into(),
                 );
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+        logger.login_flow("LEAGUE_READY", None);
         if game == RiotGame::Tft {
             cancellable_login_step(rc.verify_authorized_login(username), &state.login_cancelled)
                 .await??;
@@ -561,9 +740,11 @@ async fn finalize_login(
             rc.open_tft_lobby().await?;
         }
     }
+    if cfg!(debug_assertions) {
+        logger.login_flow("FINAL_VERIFY", None);
+    }
     cancellable_login_step(rc.verify_authorized_login(username), &state.login_cancelled).await??;
     check_cancelled(state)?;
-    logger.login_flow("DONE", Some(game.name()));
     rc.invalidate_cache();
     if !shared_account && game.uses_league() {
         trigger_cloud_sync(state);
@@ -641,6 +822,29 @@ async fn run_uia_login(
             )
         })
         .await;
+        if cfg!(debug_assertions) {
+            let category = match &result {
+                Ok(Ok(())) => None,
+                Err(_) => Some("worker"),
+                Ok(Err(e)) => {
+                    let message = e.to_string();
+                    Some(if message.contains("window not found") {
+                        "window_missing"
+                    } else if message.contains("fields not found") {
+                        "fields_missing"
+                    } else if message.contains("username was not verified") {
+                        "field_verification"
+                    } else if message.contains("Login cancelled") {
+                        "cancelled"
+                    } else {
+                        "automation"
+                    })
+                }
+            };
+            if let Some(reason) = category {
+                state.logger.login_flow("UIA_FAILURE", Some(reason));
+            }
+        }
         matches!(result, Ok(Ok(())))
     }
 }
@@ -668,11 +872,24 @@ async fn wait_rso_with_cancel(
     timeout_secs: u64,
     state: &AppState,
 ) -> Result<bool, String> {
+    let (mut unknown, mut opposite, mut matched) = (0, 0, 0);
     let result = cancellable_login_step(
-        rc.wait_for_rso_state(authorized, Duration::from_secs(timeout_secs)),
+        rc.wait_for_rso_observed(authorized, Duration::from_secs(timeout_secs), |sample| {
+            match sample {
+                None => unknown += 1,
+                Some(value) if value == authorized => matched += 1,
+                Some(_) => opposite += 1,
+            }
+        }),
         &state.login_cancelled,
     )
     .await;
+    if cfg!(debug_assertions) {
+        state.logger.login_flow(
+            "RSO_SAMPLE",
+            Some(&format!("unknown={unknown} opposite={opposite} matched={matched}")),
+        );
+    }
     if result.is_err() {
         state.logger.login_flow("CANCELLED", None);
     }
@@ -764,10 +981,10 @@ fn delete_rc_session_data(logger: &FileLogger) {
     for path in &paths_to_delete {
         if path.exists() {
             match std::fs::remove_file(path) {
-                Ok(_) => logger.login_flow("CLEANUP", Some(&format!("deleted {}", path.display()))),
+                Ok(_) => logger.login_flow("CLEANUP", Some("old session file removed")),
                 Err(e) => logger.login_flow(
                     "CLEANUP",
-                    Some(&format!("failed to delete {}: {}", path.display(), e)),
+                    Some(&format!("session cleanup failed: {:?}", e.kind())),
                 ),
             }
         }
@@ -777,6 +994,41 @@ fn delete_rc_session_data(logger: &FileLogger) {
 #[cfg(test)]
 mod login_guard_tests {
     use super::*;
+
+    #[test]
+    fn locked_launch_is_never_replayed() {
+        for retried in [false, true] {
+            assert_eq!(launch_failure("RC /launch: HTTP 423", retried), LaunchFailure::CheckRunning);
+            assert_eq!(launch_failure("RC /launch: HTTP 4230", retried), LaunchFailure::Other);
+        }
+    }
+
+    #[tokio::test]
+    async fn locked_launch_requires_a_process_even_after_grace() {
+        assert!(!confirm_running(|| false, Duration::ZERO).await);
+        assert!(confirm_running(|| true, Duration::ZERO).await);
+        let calls = std::cell::Cell::new(0);
+        assert!(confirm_running(|| {
+            calls.set(calls.get() + 1);
+            calls.get() == 2
+        }, Duration::from_secs(2)).await);
+    }
+
+    #[test]
+    fn only_a_confirmed_eula_rejection_allows_a_single_launch_retry() {
+        let eula = "RC /product-launcher: HTTP 464 eula_not_accepted";
+        assert_eq!(launch_failure(eula, false), LaunchFailure::WaitOnce);
+        assert_eq!(launch_failure(eula, true), LaunchFailure::NeedsUser);
+        for error in [
+            "RC request failed: timeout", "RC /launch: HTTP 464",
+            "RC /launch: HTTP 401", "RC /launch: HTTP 403 eula_not_accepted",
+            "RC /launch: HTTP 429", "RC /launch: HTTP 503",
+        ] {
+            assert_eq!(launch_failure(error, false), LaunchFailure::Other);
+            assert_eq!(launch_failure(error, true), LaunchFailure::Other);
+        }
+    }
+
     #[tokio::test]
     async fn unconfirmed_process_exit_never_allows_session_cleanup_to_continue() {
         let cancelled = AtomicBool::new(false);

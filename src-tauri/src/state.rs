@@ -71,7 +71,11 @@ impl AppState {
         ));
         let login_cancelled = Arc::new(AtomicBool::new(false));
 
-        logger.info("RustLM starting up...");
+        logger.info(if cfg!(debug_assertions) {
+            "RustLM starting up [login-diag-v3 debug]"
+        } else {
+            "RustLM starting up..."
+        });
 
         Self {
             lifecycle: crate::services::lifecycle::Lifecycle::default(),
