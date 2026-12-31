@@ -100,7 +100,6 @@ fn apply(moves: &[Move]) -> Result<(), String> {
 
 #[tauri::command]
 pub fn change_riot_cache(restore: bool) -> Result<(), String> {
-    use crate::services::riot_client::RiotClientService;
     use std::time::SystemTime;
     let _guard = crate::services::client_action()
         .try_lock()
@@ -115,18 +114,21 @@ pub fn change_riot_cache(restore: bool) -> Result<(), String> {
         .unwrap_or_default()
         .as_millis();
     let moves = plan(&roaming, &local, restore, stamp)?;
-    if RiotClientService::is_riot_client_running()
-        || [
-            "LeagueClient.exe",
-            "LeagueClientUx.exe",
-            "League of Legends.exe",
-            "VALORANT.exe",
-            "VALORANT-Win64-Shipping.exe",
-            "RiotClientUxRender.exe",
-            "RiotClientElectron.exe",
-        ]
-        .iter()
-        .any(|name| RiotClientService::is_process_running(name))
+    #[cfg(windows)]
+    if !crate::services::riot_client::RiotClientService::checked_process_pids(&[
+        "RiotClientServices.exe",
+        "Riot Client.exe",
+        "RiotClientUx.exe",
+        "LeagueClient.exe",
+        "LeagueClientUx.exe",
+        "League of Legends.exe",
+        "VALORANT.exe",
+        "VALORANT-Win64-Shipping.exe",
+        "RiotClientUxRender.exe",
+        "RiotClientElectron.exe",
+    ])
+    .map_err(|_| "Не удалось проверить процессы Riot. Кэш не изменён.")?
+    .is_empty()
     {
         return Err("Закройте игры и выйдите из Riot Client через значок в трее.".into());
     }
@@ -135,6 +137,16 @@ pub fn change_riot_cache(restore: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(windows)]
+    fn snapshot_sees_the_test_process() {
+        let path = std::env::current_exe().unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let pids =
+            crate::services::riot_client::RiotClientService::checked_process_pids(&[name]).unwrap();
+        assert!(pids.contains(&std::process::id()));
+    }
+
     #[test]
     fn backup_restore_and_failure() {
         let root = std::env::temp_dir().join(format!(

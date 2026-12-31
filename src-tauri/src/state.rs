@@ -72,7 +72,7 @@ impl AppState {
         let login_cancelled = Arc::new(AtomicBool::new(false));
 
         logger.info(if cfg!(debug_assertions) {
-            "RustLM starting up [login-diag-v2 debug]"
+            "RustLM starting up [login-diag-v3 debug]"
         } else {
             "RustLM starting up..."
         });

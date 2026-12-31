@@ -334,39 +334,39 @@ impl RiotClientService {
     /// Find all PIDs of a process by name using CreateToolhelp32Snapshot.
     #[cfg(windows)]
     fn find_process_pids(name: &str) -> Vec<u32> {
-        use windows::Win32::Foundation::CloseHandle;
+        Self::checked_process_pids(&[name]).unwrap_or_default()
+    }
+
+    /// Cache operations must distinguish a failed snapshot from an idle client.
+    #[cfg(windows)]
+    pub(crate) fn checked_process_pids(names: &[&str]) -> windows::core::Result<Vec<u32>> {
+        use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES};
         use windows::Win32::System::Diagnostics::ToolHelp::*;
 
         let mut pids = Vec::new();
         unsafe {
-            let snapshot = match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-                Ok(h) => h,
-                Err(_) => return pids,
-            };
-
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
             let mut entry = PROCESSENTRY32W::default();
             entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-
-            if Process32FirstW(snapshot, &mut entry).is_ok() {
-                loop {
-                    let exe_name = String::from_utf16_lossy(
-                        &entry.szExeFile[..entry
-                            .szExeFile
-                            .iter()
-                            .position(|&c| c == 0)
-                            .unwrap_or(entry.szExeFile.len())],
-                    );
-                    if exe_name.eq_ignore_ascii_case(name) {
-                        pids.push(entry.th32ProcessID);
-                    }
-                    if Process32NextW(snapshot, &mut entry).is_err() {
-                        break;
-                    }
+            let mut next = Process32FirstW(snapshot, &mut entry);
+            let mut seen = false;
+            while next.is_ok() {
+                seen = true;
+                let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                if names.iter().any(|name| exe.eq_ignore_ascii_case(name)) {
+                    pids.push(entry.th32ProcessID);
                 }
+                next = Process32NextW(snapshot, &mut entry);
             }
             let _ = CloseHandle(snapshot);
+            if let Err(e) = next {
+                if !seen || e.code() != windows::core::HRESULT::from_win32(ERROR_NO_MORE_FILES.0) {
+                    return Err(e);
+                }
+            }
         }
-        pids
+        Ok(pids)
     }
 
     /// Check if any Riot Client process is running.

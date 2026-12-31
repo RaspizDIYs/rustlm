@@ -41,6 +41,7 @@ pub mod file_logger;
 pub mod goodluck_auth;
 pub mod lol_config;
 pub mod reveal;
+pub(crate) mod login_health;
 pub mod riot_client;
 mod lcu_request_policy;
 pub mod rune_data;

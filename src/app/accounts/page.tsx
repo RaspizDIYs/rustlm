@@ -90,6 +90,9 @@ import {
 
 import { LOL_SERVERS_FOR_SELECT as SERVERS } from "@/lib/lol-servers";
 import { toast } from "sonner";
+import { RiotCacheCard } from "@/components/riot-cache-card";
+
+type LoginHelp = "network" | "pending" | "pending-network" | "captcha" | "clear";
 
 const hasValidPuuid = (value: string) => /^[A-Za-z0-9_-]{78}$/.test(value);
 
@@ -104,6 +107,7 @@ export default function AccountsPage() {
   const [loading, setLoading] = useState(true);
   const [loginInProgress, setLoginInProgress] = useState<string | null>(null);
   const [loginProgress, setLoginProgress] = useState<string>("");
+  const [loginHelp, setLoginHelp] = useState<LoginHelp>("clear");
   const [loginError, setLoginError] = useState<string | null>(null);
   const [connectivity, setConnectivity] = useState<ClientConnectivityStatus | null>(null);
   const [hideLogins, setHideLogins] = useState(false);
@@ -269,6 +273,7 @@ export default function AccountsPage() {
     let disposed = false;
     const onVisible = () => { if (!document.hidden) { void pollConnectivity(); void fetchSharedAccounts(); } };
     document.addEventListener("visibilitychange", onVisible);
+    let unlistenHelp: (() => void) | undefined;
     let unlistenProgress: (() => void) | undefined;
     let unlistenGlAuth: (() => void) | undefined;
     let unlistenCloud: (() => void) | undefined;
@@ -280,6 +285,10 @@ export default function AccountsPage() {
       unlistenProgress = await listen<string>("login-progress", (event) => {
         setLoginProgress(event.payload);
       });
+      unlistenHelp = await listen<LoginHelp>("login-help", ({ payload }) => {
+        if (!disposed) setLoginHelp(payload);
+      });
+      if (disposed) { unlistenHelp(); unlistenProgress(); return; }
       unlistenCloud = await listen("cloud-sync-complete", () => {
         fetchAccounts();
       });
@@ -321,6 +330,7 @@ export default function AccountsPage() {
       document.removeEventListener("visibilitychange", onVisible);
       if (pollRef.current) clearInterval(pollRef.current);
       clearInterval(sharedPoll);
+      unlistenHelp?.();
       unlistenProgress?.();
       unlistenGlAuth?.();
       unlistenCloud?.();
@@ -737,6 +747,7 @@ export default function AccountsPage() {
 
   const handleSharedLogin = async (account: SharedAccount) => {
     const key = `shared:${account.id}`;
+    setLoginHelp("clear");
     setLoginInProgress(key);
     setLoginProgress("");
     setLoginError(null);
@@ -760,6 +771,33 @@ export default function AccountsPage() {
 
   return (
     <div className="accounts-page flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-hidden">
+      {loginHelp !== "clear" && (
+        <div className="shrink-0 max-h-[45vh] overflow-y-auto rounded-lg border border-amber-500/40 bg-amber-500/5 p-3 text-sm space-y-2">
+          <div className="flex items-start gap-3">
+            <div className="flex-1 space-y-1" role="status">
+              {loginHelp === "captcha" ? (
+                <p>Riot сообщил об ошибке hCaptcha. Проверьте подключение Riot Client и повторите проверку в его окне.</p>
+              ) : loginHelp !== "network" && (
+                <p>Riot не подтвердил вход за 20 секунд. Проверьте, не ждёт ли клиент подтверждения или кода.</p>
+              )}
+              {(loginHelp === "network" || loginHelp === "pending-network") && (
+                <p>RustLM не смог полностью загрузить скрипт hCaptcha. Проверьте сеть и исключения VPN. У Riot Client маршрут может отличаться.</p>
+              )}
+              {loginHelp !== "network" && loginInProgress !== null && (
+                <p>Если окно зависло, отмените ожидание. Затем можно обновить кэш с резервной копией.</p>
+              )}
+            </div>
+            {loginHelp !== "network" && loginInProgress !== null && (
+              <Button variant="outline" size="sm" onClick={async () => {
+                try { await (await import("@/lib/tauri")).cancelLogin(); }
+                catch { toast.error("Не удалось отменить ожидание."); }
+              }}>Отменить ожидание</Button>
+            )}
+            <Button size="icon-sm" variant="ghost" aria-label="Скрыть подсказку" onClick={() => setLoginHelp("clear")}><X /></Button>
+          </div>
+          {loginHelp !== "network" && loginInProgress === null && <RiotCacheCard />}
+        </div>
+      )}
       {loginError && (
         <div className="shrink-0 rounded-lg border border-destructive/50 bg-destructive/10 px-4 py-2 text-sm text-destructive">
           {loginError}
@@ -1050,6 +1088,7 @@ export default function AccountsPage() {
                                           await cancelLogin();
                                         } catch { }
                                       }}><X/></Button>:isNotActivated?<Button size="icon-sm" variant="outline" aria-label="Активировать" disabled={loginInProgress!==null} onClick={()=>openEditDialog(account)}><KeyRound/></Button>:<GameLaunchButtons disabled={loginInProgress!==null} onLaunch={async (game) => {
+                                      setLoginHelp("clear");
                                       setLoginInProgress(account.Username);
                                       setLoginProgress("");
                                       setLoginError(null);
